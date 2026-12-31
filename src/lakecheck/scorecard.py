@@ -16,7 +16,7 @@ import html
 import json
 import operator
 import re
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from importlib import resources
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -49,8 +49,19 @@ def load_scorecard_config(path: Optional[str] = None) -> List[DimensionSpec]:
             raw = json.load(f)
     else:
         raw = json.loads(resources.files("lakecheck").joinpath("resources/scorecard.json").read_text("utf-8"))
-    specs = [DimensionSpec(d["dimension"], d.get("metric", ""), float(d["weight"]), str(d["target"]))
-             for d in raw["dimensions"]]
+    if not isinstance(raw, dict) or not isinstance(raw.get("dimensions"), list) or not raw["dimensions"]:
+        raise ValueError("Scorecard config must be an object with a non-empty 'dimensions' list")
+    specs = []
+    for i, d in enumerate(raw["dimensions"]):
+        missing = [k for k in ("dimension", "weight", "target") if not isinstance(d, dict) or k not in d]
+        if missing:
+            raise ValueError(f"Scorecard config dimensions[{i}]: missing {missing}")
+        unknown = sorted(set(d) - {"dimension", "metric", "weight", "target"})
+        if unknown:
+            raise ValueError(f"Scorecard config dimensions[{i}] ({d['dimension']}): unknown key(s) {unknown}")
+        if isinstance(d["weight"], bool) or not isinstance(d["weight"], (int, float)):
+            raise ValueError(f"Scorecard config {d['dimension']}: weight must be a number, got {d['weight']!r}")
+        specs.append(DimensionSpec(d["dimension"], d.get("metric", ""), float(d["weight"]), str(d["target"])))
     names = [s.dimension for s in specs]
     if len(set(names)) != len(names):
         raise ValueError("Duplicate dimension in scorecard config")
@@ -130,7 +141,7 @@ class Scorecard:
     def to_markdown(self) -> str:
         t = self._table()
         lines = ["| " + " | ".join(t[0]) + " |", "|---|---|--:|--:|--:|--:|"]
-        for i, row in enumerate(t[1:], 1):
+        for row in t[1:]:
             cells = [f"**{c}**" if row[0] == "OVERALL" and c else c for c in row]
             lines.append("| " + " | ".join(cells) + " |")
         return "\n".join(lines + [""] + [f"_{n}_" for n in self._notes()]).rstrip() + "\n"

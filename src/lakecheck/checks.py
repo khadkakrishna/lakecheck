@@ -15,22 +15,9 @@ import json
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-_IDENT = re.compile(r"^[A-Za-z0-9_\-]+$")
+from .sql import is_single_select, quote_ident, quote_table, sql_literal
 
-
-def quote_ident(name: str) -> str:
-    return "`" + name.replace("`", "``") + "`"
-
-
-def quote_table(name: str) -> str:
-    parts = name.split(".")
-    if not 1 <= len(parts) <= 3 or not all(_IDENT.match(p) for p in parts):
-        raise ValueError(f"Invalid table name: {name!r} (expected catalog.schema.table)")
-    return ".".join(quote_ident(p) for p in parts)
-
-
-def sql_literal(value: Any) -> str:
-    return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+__all__ = ["quote_ident", "quote_table", "sql_literal"]  # re-exported for backwards compatibility
 
 
 def _need(p: Dict[str, Any], *keys: str) -> None:
@@ -100,6 +87,18 @@ def _record_freshness(c: str, p: Dict[str, Any]) -> str:
     return f"{c} IS NOT NULL AND ({base} - unix_timestamp(cast({c} AS timestamp))) > {seconds!r}"
 
 
+def _luhn(c: str, p: Dict[str, Any]) -> str:
+    """Not 12-19 digits (spaces / dashes ignored), or the Luhn check digit is wrong (mistyped card numbers)."""
+    d = f"regexp_replace(cast({c} AS string), '[ -]', '')"
+    doubled = ("transform(reverse(split({d}, '')), (x, i) -> CASE WHEN i % 2 = 1 "
+               "THEN cast(x AS int) * 2 - CASE WHEN cast(x AS int) > 4 THEN 9 ELSE 0 END "
+               "ELSE cast(x AS int) END)").format(d=d)
+    # CASE short-circuits, so non-digit values never reach cast(x AS int) (safe under ANSI mode)
+    return (f"{c} IS NOT NULL AND trim(cast({c} AS string)) != '' AND CASE "
+            f"WHEN NOT ({d} rlike '^[0-9]{{12,19}}$') THEN TRUE "
+            f"ELSE aggregate({doubled}, 0, (acc, y) -> acc + y) % 10 != 0 END")
+
+
 CONDITIONS: Dict[str, Callable[[str, Dict[str, Any]], str]] = {
     "not_null": lambda c, p: f"{c} IS NULL",
     "not_empty": lambda c, p: f"trim(cast({c} AS string)) = ''",
@@ -119,6 +118,10 @@ CONDITIONS: Dict[str, Callable[[str, Dict[str, Any]], str]] = {
     "future_timestamp": lambda c, p: f"cast({c} AS timestamp) > current_timestamp()",
     "sentinel_dates": lambda c, p: f"cast({c} AS date) IN ('1900-01-01', '1970-01-01', '0001-01-01', '9999-12-31')",
     "record_freshness": _record_freshness,
+    "luhn": _luhn,
+    # get_json_object returns NULL for malformed / truncated JSON (it does not reject trailing text)
+    "valid_json": lambda c, p: (f"{c} IS NOT NULL AND trim(cast({c} AS string)) != '' AND "
+                                f"get_json_object(cast({c} AS string), '$') IS NULL"),
 }
 
 
@@ -143,12 +146,34 @@ def _aggregate(c: str, p: Dict[str, Any]) -> str:
     return _AGGS[agg].format(c=c)
 
 
+def _missing_periods(c: str, p: Dict[str, Any]) -> str:
+    """Number of empty hour/day/week/month buckets between the column's first and last value."""
+    grain = p.get("grain") or "day"
+    ts = f"cast({c} AS timestamp)"
+    if grain == "hour":
+        b = f"date_trunc('HOUR', {ts})"
+        span = f"cast(round((unix_timestamp(max({b})) - unix_timestamp(min({b}))) / 3600) AS bigint)"
+    elif grain == "day":
+        b = f"cast({c} AS date)"
+        span = f"datediff(max({b}), min({b}))"
+    elif grain == "week":
+        b = f"cast(date_trunc('WEEK', {ts}) AS date)"
+        span = f"cast(datediff(max({b}), min({b})) / 7 AS bigint)"
+    elif grain == "month":
+        b = f"trunc(cast({c} AS date), 'MM')"
+        span = f"cast(months_between(max({b}), min({b})) AS bigint)"
+    else:
+        raise ValueError("params.grain must be one of ['hour', 'day', 'week', 'month']")
+    return f"({span} + 1 - count(DISTINCT {b}))"
+
+
 # column probes that are not simple row conditions: (quoted column, params) -> SQL aggregate
 COLUMN_PROBES: Dict[str, Callable[[str, Dict[str, Any]], str]] = {
     "unique": lambda c, p: f"(count({c}) - count(DISTINCT {c}))",
     "freshness": lambda c, p: f"timestampdiff(HOUR, cast(max({c}) AS timestamp), current_timestamp())",
     "distinct_count": lambda c, p: f"approx_count_distinct({c})",
     "aggregate_between": _aggregate,
+    "missing_periods": _missing_periods,
     # history-compared value probes (see ANOMALY_PROBES)
     "mean_anomaly": lambda c, p: _AGGS["mean"].format(c=c),
     "distinct_count_anomaly": lambda c, p: f"approx_count_distinct({c})",
@@ -205,7 +230,6 @@ TABLE_PROBES: Dict[str, Callable[..., str]] = {
 
 _SIDE_AGGS = {"count": "count({c})", "sum": "sum(cast({c} AS double))", "avg": "avg(cast({c} AS double))",
               "min": "min(cast({c} AS double))", "max": "max(cast({c} AS double))"}
-_SELECT_ONLY = re.compile(r"^\s*(select|with)\b", re.IGNORECASE)
 
 
 def _side_agg(agg: str, column: Optional[str]) -> str:
@@ -256,9 +280,11 @@ def _outliers_sql(qtable: str, where: str, column: str, p: Dict[str, Any]) -> st
 
 def build_side_query(check: str, qtable: str, where: str, column: Optional[str],
                      params: Dict[str, Any], total: int) -> str:
+    if check in ("referential_integrity", "outliers_mad") and not column:
+        raise ValueError(f"{check} needs a column")
     if check == "referential_integrity":
         _need(params, "ref_table", "ref_column")
-        c = quote_ident(column)
+        c = quote_ident(column)  # type: ignore[arg-type]  # checked above
         scope = f"{c} IS NOT NULL" + (f" AND ({where})" if where else "")
         hint = "/*+ BROADCAST(b) */ " if params.get("broadcast_ref") else ""  # for small reference tables
         return (f"SELECT {hint}count(*) FROM (SELECT {c} AS k FROM {qtable} WHERE {scope}) a "
@@ -271,12 +297,12 @@ def build_side_query(check: str, qtable: str, where: str, column: Optional[str],
     if check == "aggregate_match":
         return _aggregate_match_sql(qtable, where, params)
     if check == "outliers_mad":
-        return _outliers_sql(qtable, where, column, params)
+        return _outliers_sql(qtable, where, column, params)  # type: ignore[arg-type]  # checked above
     if check == "custom_sql":
         _need(params, "query")
-        q = str(params["query"]).strip().rstrip(";")
-        if ";" in q or not _SELECT_ONLY.match(q):
+        if not is_single_select(params["query"]):
             raise ValueError("custom_sql must be a single SELECT / WITH statement")
+        q = str(params["query"]).strip().rstrip(";")
         scoped = f"(SELECT * FROM {qtable}" + (f" WHERE {where}" if where else "") + ") AS _lakecheck_t"
         return q.replace("{table}", scoped)
     raise ValueError(f"No side query for {check!r}")
@@ -293,7 +319,7 @@ COUNT_CHECKS = {"not_null", "not_empty", "non_negative", "positive", "no_nan_inf
                 "length_between", "regex_match", "regex_not_match", "accepted_values", "not_in_list",
                 "no_padding_whitespace", "valid_date_string", "future_timestamp", "sentinel_dates",
                 "unique", "sql_expression", "composite_unique", "referential_integrity", "record_freshness",
-                "outliers_mad"}
+                "outliers_mad", "luhn", "valid_json"}
 
 KNOWN_CHECKS = set(CONDITIONS) | set(COLUMN_PROBES) | set(TABLE_PROBES) | SIDE_CHECKS | DERIVED
 
@@ -344,6 +370,13 @@ def evaluate_probe(check: str, observed: Optional[float], total: int,
         too_many = hi is not None and n > int(hi)
         return (too_few or too_many, f"{lo if lo is not None else 0} <= distinct <= {hi if hi is not None else 'inf'}",
                 f"{n} distinct value(s)")
+    if check == "missing_periods":
+        grain, limit = params.get("grain") or "day", int(params.get("max_missing", 0))
+        expected = f"missing {grain}s <= {limit}"
+        if observed is None:
+            return False, expected, "no non-null values; nothing to check"
+        n = int(observed)
+        return n > limit, expected, f"{n} {grain}(s) with no rows between the first and last value (limit {limit})"
     if check in ("aggregate_between", "aggregate_expression", "custom_sql"):
         return _between(observed, params, params.get("agg") or params.get("name") or "value")
     if check == "aggregate_match":

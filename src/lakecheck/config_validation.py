@@ -9,6 +9,7 @@ import difflib
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
 from . import checks
+from .params import validate_params
 from .rules import Rule
 
 PIPELINE_KEYS = {"pipeline_name", "include_rules", "exclude_rules", "include_tags", "enabled", "tables"}
@@ -35,6 +36,10 @@ def _str_list(where: str, key: str, value: Any) -> List[str]:
     return []
 
 
+def _bool(where: str, key: str, value: Any) -> List[str]:
+    return [] if value is None or isinstance(value, bool) else [f"{where}: {key!r} must be true or false"]
+
+
 def validate_overrides(overrides: Any, rules: Sequence[Rule], where: str = "overrides") -> Tuple[List[str], List[str]]:
     """Returns (errors, warnings) for one table's overrides object."""
     errors: List[str] = []
@@ -43,7 +48,8 @@ def validate_overrides(overrides: Any, rules: Sequence[Rule], where: str = "over
         return errors, warnings
     if not isinstance(overrides, dict):
         return [f"{where}: must be an object keyed by rule_id"], warnings
-    ids = {r.rule_id for r in rules}
+    by_id = {r.rule_id: r for r in rules}
+    ids = set(by_id)
     for rule_id, ov in overrides.items():
         at = f"{where}.{rule_id}"
         if rule_id not in ids:
@@ -57,14 +63,22 @@ def validate_overrides(overrides: Any, rules: Sequence[Rule], where: str = "over
                 continue
             errors += _unknown_keys(loc, inst, OVERRIDE_KEYS)
             errors += _str_list(loc, "columns", inst.get("columns"))
-            if "filter" in inst and not isinstance(inst["filter"], str):
-                errors.append(f"{loc}: 'filter' must be a SQL string")
+            flt = inst.get("filter")
+            if "filter" in inst and (not isinstance(flt, str) or not flt.strip()):
+                errors.append(f"{loc}: 'filter' must be a non-empty SQL string")
             params = inst.get("params")
             if params is not None and not isinstance(params, dict):
                 errors.append(f"{loc}: 'params' must be an object")
-            elif isinstance(params, dict):
-                for k in MISPLACED_IN_PARAMS & set(params):
-                    errors.append(f"{loc}: {k!r} is inside 'params'; move it up one level, next to 'params'")
+                continue
+            misplaced = sorted(MISPLACED_IN_PARAMS & set(params or {}))
+            for k in misplaced:
+                errors.append(f"{loc}: {k!r} is inside 'params'; move it up one level, next to 'params'")
+            if not misplaced:
+                # names, types, ranges and required params, once merged with the rule's defaults
+                rule = by_id[rule_id]
+                pe, pw = validate_params(rule.check, {**rule.params, **(params or {})})
+                errors += [f"{loc}.params: {e}" for e in pe]
+                warnings += [f"{loc}.params: {w}" for w in pw]
     return errors, warnings
 
 
@@ -98,6 +112,7 @@ def validate_pipeline_config(cfg: Any, rules: Sequence[Rule]) -> Tuple[List[str]
             continue
         if not name or not isinstance(name, str):
             errors.append(f"{where}: 'pipeline_name' is required")
+        errors += _bool(where, "enabled", p.get("enabled"))
         errors += _unknown_keys(where, p, PIPELINE_KEYS)
         check_selection(where, p)
         tables = p.get("tables")
@@ -109,6 +124,9 @@ def validate_pipeline_config(cfg: Any, rules: Sequence[Rule]) -> Tuple[List[str]
             if not isinstance(t, dict) or not t.get("table"):
                 errors.append(f"{tw}: needs a 'table'")
                 continue
+            if not isinstance(t["table"], str):
+                errors.append(f"{tw}: 'table' must be a string")
+                continue
             tw += f" ({t['table']})"
             try:
                 checks.quote_table(t["table"])
@@ -118,6 +136,10 @@ def validate_pipeline_config(cfg: Any, rules: Sequence[Rule]) -> Tuple[List[str]
                 errors.append(f"{tw}: duplicate (pipeline, table); the later entry would overwrite the earlier one")
             seen.add((name, t["table"]))
             errors += _unknown_keys(tw, t, TABLE_KEYS)
+            errors += _bool(tw, "enabled", t.get("enabled"))
+            wc = t.get("where_clause")
+            if wc is not None and (not isinstance(wc, str) or not wc.strip()):
+                errors.append(f"{tw}: 'where_clause' must be a non-empty SQL string")
             check_selection(tw, t)
             oe, ow = validate_overrides(t.get("overrides"), rules, f"{tw}.overrides")
             errors += oe

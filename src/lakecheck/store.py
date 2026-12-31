@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
-from .checks import quote_ident, sql_literal
-from .engine import CheckResult, History, Issue, Metric
+from .models import CheckResult, History, Issue, Metric
 from .rules import Rule
+from .sql import quote_ident, sql_literal
 
 
 @dataclass(frozen=True)

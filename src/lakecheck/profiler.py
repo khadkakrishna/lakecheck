@@ -10,11 +10,11 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .checks import quote_ident
 from .rules import type_category
+from .sql import quote_ident
 
 KEY_LIKE = re.compile(r"(^id$|_id$|_key$|^uuid$|_uuid$)", re.IGNORECASE)
 
@@ -35,6 +35,32 @@ class ProfileOptions:
     range_margin: float = 0.10        # widen min/max by this share of (max - min) each side
     range_slack_pct: float = 0.5      # IN_RANGE / ACCEPTED_VALUES allowed fail %
     unique_ratio: float = 0.99        # key-like columns at/above this distinct ratio -> UNIQUE_KEY
+
+    def __post_init__(self) -> None:
+        """Reject impossible options up front instead of producing a silently empty or wrong profile."""
+        def num(name: str, lo: float, hi: Optional[float] = None, lo_open: bool = False) -> None:
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                problems.append(f"{name} must be a number, got {v!r}")
+            elif (v <= lo if lo_open else v < lo) or (hi is not None and v > hi):
+                bound = f"{'>' if lo_open else '>='} {lo:g}" + (f" and <= {hi:g}" if hi is not None else "")
+                problems.append(f"{name} must be {bound}, got {v!r}")
+
+        problems: List[str] = []
+        num("sample_fraction", 0, 1, lo_open=True)
+        num("limit", 0, lo_open=True)
+        num("min_rows", 0)
+        for ratio in ("max_null_ratio", "distinct_ratio", "unique_ratio"):
+            num(ratio, 0, 1)
+        num("null_slack_pct", 0, 100)
+        num("range_slack_pct", 0, 100)
+        num("max_in_count", 1)
+        num("num_sigmas", 0, lo_open=True)
+        num("range_margin", 0)
+        if self.where is not None and (not isinstance(self.where, str) or not self.where.strip()):
+            problems.append("where must be a non-empty SQL string or None")
+        if problems:
+            raise ValueError("Invalid profile options: " + "; ".join(problems))
 
 
 @dataclass
@@ -200,7 +226,7 @@ def suggest(rows: int, stats: Dict[str, ColumnStats], opt: ProfileOptions,
         # IN_RANGE: numeric columns with real spread
         if cat == "numeric" and s.count and s.min is not None and s.max is not None and s.min != s.max:
             lo, hi = s.min, s.max
-            if opt.remove_outliers and s.stddev:
+            if opt.remove_outliers and s.stddev and s.mean is not None:
                 lo, hi = max(lo, s.mean - opt.num_sigmas * s.stddev), min(hi, s.mean + opt.num_sigmas * s.stddev)
             span = hi - lo
             lo, hi = _round_sig(lo - opt.range_margin * span), _round_sig(hi + opt.range_margin * span)

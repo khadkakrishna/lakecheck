@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from lakecheck import LakeCheck
+from lakecheck import ConfigError, LakeCheck
 
 CAT, SCH = "spark_catalog", "dq_new"
 
@@ -130,8 +130,9 @@ def test_custom_sql(spark, dq):
     i = one(res, "CUSTOM_SQL")
     assert i.observed_value == 2 and i.rule_name == "no negatives"
     for bad in ("DROP TABLE x", "SELECT 1; SELECT 2", "INSERT INTO x VALUES (1)"):
-        res = run(dq, t, ["CUSTOM_SQL"], {"CUSTOM_SQL": {"params": {"query": bad, "min": 0}}})
-        assert one(res, "CUSTOM_SQL").issue_type == "CONFIG_ERROR", bad
+        # ad-hoc overrides are validated before anything runs
+        with pytest.raises(ConfigError, match="single SELECT"):
+            run(dq, t, ["CUSTOM_SQL"], {"CUSTOM_SQL": {"params": {"query": bad, "min": 0}}})
 
 
 # ---- scan isolation ---------------------------------------------------------------------------------------------
@@ -205,3 +206,73 @@ def test_split_requires_an_explicit_rule_choice(spark, dq):
     df = spark.createDataFrame(ROWS, "id long, email string, amount double, status string")
     with pytest.raises(ValueError, match="Choose rules explicitly"):
         dq.split(df)
+
+
+# ---- Luhn, JSON, missing periods (added checks) -------------------------------------------------------
+
+CARDS = {"4111 1111 1111 1111": True, "5500-0000-0000-0004": True, "378282246310005": True,
+         "4111111111111112": False, "1234": False, "4111x11111111111": False, "": None, None: None}
+
+
+@pytest.mark.parametrize("ansi", ["false", "true"])
+def test_luhn_matches_reference(spark, dq, ansi):
+    spark.conf.set("spark.sql.ansi.enabled", ansi)
+    try:
+        t = table(spark, "cards", [(i, v) for i, v in enumerate(CARDS)], "id long, card_number string")
+        res = run(dq, t, ["CARD_NUMBER_LUHN"])
+        bad = [v for v, ok in CARDS.items() if ok is False]   # same cases as the Python reference in test_validation
+        i = one(res, "CARD_NUMBER_LUHN", "card_number")
+        assert (i.failed_count, i.total_count) == (len(bad), len(CARDS))   # NULL and '' are not judged
+
+        valid, invalid = dq.split(spark.table(t), rule_ids=["CARD_NUMBER_LUHN"], fail_on="medium")
+        assert sorted(r.card_number for r in invalid.collect()) == sorted(bad)
+        assert valid.count() == len(CARDS) - len(bad)
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+
+
+def test_valid_json(spark, dq):
+    rows = [(1, '{"a": 1}'), (2, "[1, 2]"), (3, '{"a": '), (4, "not json"), (5, None), (6, " ")]
+    t = table(spark, "js", rows, "id long, payload string")
+    i = one(run(dq, t, ["VALID_JSON"]), "VALID_JSON", "payload")
+    assert (i.failed_count, i.total_count) == (2, 6)                     # truncated + plain text
+
+
+def test_missing_periods(spark, dq):
+    day = datetime(2026, 3, 1, 12)
+    days = [day + timedelta(days=d) for d in (0, 1, 2, 5, 6, 9)]          # gaps: 3,4 and 7,8 -> 4 days
+    t = table(spark, "series", [(i, ts, ts.date()) for i, ts in enumerate(days)], "id long, ts timestamp, d date")
+    ov = lambda col, **p: {"NO_MISSING_PERIODS": {"columns": [col], "params": p}}
+    i = one(run(dq, t, ["NO_MISSING_PERIODS"], ov("ts")), "NO_MISSING_PERIODS", "ts")
+    assert i.observed_value == 4 and i.issue_type == "RULE_BREACH" and i.dimension == "completeness"
+    assert one(run(dq, t, ["NO_MISSING_PERIODS"], ov("d")), "NO_MISSING_PERIODS", "d").observed_value == 4
+    assert not run(dq, t, ["NO_MISSING_PERIODS"], ov("ts", max_missing=4)).issues
+    assert not run(dq, t, ["NO_MISSING_PERIODS"], ov("ts", grain="week")).issues   # 1-2 Mar .. 10 Mar: 2 weeks, both present
+
+    hours = [day + timedelta(hours=h) for h in (0, 1, 3, 4)]                         # hour 2 missing
+    t = table(spark, "hourly", [(i, ts) for i, ts in enumerate(hours)], "id long, ts timestamp")
+    assert one(run(dq, t, ["NO_MISSING_PERIODS"], ov("ts", grain="hour")), "NO_MISSING_PERIODS", "ts").observed_value == 1
+
+    months = [datetime(2026, m, 15) for m in (1, 2, 5)]                              # Mar, Apr missing
+    t = table(spark, "monthly", [(i, ts) for i, ts in enumerate(months)], "id long, ts timestamp")
+    assert one(run(dq, t, ["NO_MISSING_PERIODS"], ov("ts", grain="month")), "NO_MISSING_PERIODS", "ts").observed_value == 2
+
+    empty = table(spark, "series_empty", [], "id long, ts timestamp")
+    res = run(dq, empty, ["NO_MISSING_PERIODS"], ov("ts"))
+    assert not res.issues and [c.passed for c in res.check_results] == [True]
+
+
+def test_run_arguments_fail_fast(spark, dq):
+    t = table(spark, "args", [(1,)], "id long")
+    with pytest.raises(ValueError, match="max_parallelism"):
+        dq.run(tables=[t], rule_ids=["ROW_COUNT_MIN"], max_parallelism=0, write_results=False)
+    with pytest.raises(ConfigError, match="Invalid table name"):
+        dq.run(tables=["bad name"], rule_ids=["ROW_COUNT_MIN"], write_results=False)
+    with pytest.raises(ConfigError, match="unknown tag 'volumes'"):
+        dq.run(tables=[t], tags=["volumes"], write_results=False)
+    with pytest.raises(ValueError, match="Unknown or disabled rule"):
+        dq.run(tables=[t], rule_ids=["NOPE"], write_results=False)
+    with pytest.raises(TypeError, match="list of table names"):
+        dq.run(tables=t, rule_ids=["ROW_COUNT_MIN"], write_results=False)
+    with pytest.raises(ValueError, match="fail_on"):
+        dq.split(spark.table(t), rule_ids=["ROW_COUNT_MIN"], fail_on="severe")

@@ -689,5 +689,41 @@
     "tags": ["custom"],
     "applies_to": {"requires_override": true},
     "params": {}
+    },
+  {
+    "rule_id": "CARD_NUMBER_LUHN",
+    "name": "Card numbers must pass the Luhn check digit",
+    "description": "12-19 digits (spaces and dashes ignored) with a valid Luhn check digit. Catches mistyped or truncated card numbers. Runs on card-number-like column names, or override columns.",
+    "scope": "column",
+    "check": "luhn",
+    "severity": "medium",
+    "dimension": "validity",
+    "tags": ["validity", "format"],
+    "applies_to": {"data_types": ["string"], "column_regex": "(card_?(number|num|no)$|^cc_?(number|num|no)$|credit_?card_?(number|num|no)?$|(^|_)pan$)"},
+    "params": {"max_fail_pct": 0}
+  },
+  {
+    "rule_id": "VALID_JSON",
+    "name": "JSON string columns must parse",
+    "description": "Flags malformed or truncated JSON (get_json_object returns NULL). Text after a complete JSON value is not detected. Runs on json/payload-named string columns, or override columns.",
+    "scope": "column",
+    "check": "valid_json",
+    "severity": "medium",
+    "dimension": "validity",
+    "tags": ["validity", "format"],
+    "applies_to": {"data_types": ["string"], "column_regex": "(json|payload)"},
+    "params": {"max_fail_pct": 0}
+  },
+  {
+    "rule_id": "NO_MISSING_PERIODS",
+    "name": "No missing hours/days/weeks/months in a time series",
+    "description": "Counts empty buckets (params.grain hour|day|week|month, default day) between the column's first and last value, within the table where_clause. Gaps after the last value are a freshness problem; use FRESHNESS for those. Needs override columns; params.max_missing (default 0).",
+    "scope": "column",
+    "check": "missing_periods",
+    "severity": "medium",
+    "dimension": "completeness",
+    "tags": ["completeness", "timeliness"],
+    "applies_to": {"requires_explicit_columns": true, "data_types": ["timestamp", "date"]},
+    "params": {"grain": "day", "max_missing": 0}
   }
 ]

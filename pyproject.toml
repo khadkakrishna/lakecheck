@@ -27,8 +27,12 @@ dependencies = []  # pyspark is provided by the Databricks runtime
 [project.optional-dependencies]
 spark = ["pyspark>=3.5,<4"]
 test = ["pytest>=7"]
-integration = ["pyspark==3.5.*", "delta-spark==3.2.*", "pytest>=7"]
-dev = ["build", "twine", "ruff", "pytest>=7"]
+# delta-spark 3.2 fails on pyspark 3.5.10 ("does not support truncate in batch mode"); 3.5.3 is verified
+integration = ["pyspark==3.5.3", "delta-spark==3.2.*", "pytest>=7"]
+dev = ["build", "twine", "ruff", "mypy", "pytest>=7", "pytest-cov"]
+
+[project.scripts]
+lakecheck = "lakecheck.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/khadkakrishna/lakecheck"
@@ -48,10 +52,27 @@ lakecheck = ["py.typed", "resources/*.json"]
 pythonpath = ["src"]
 testpaths = ["tests"]
 
+[tool.mypy]
+python_version = "3.10"
+files = ["src/lakecheck"]
+ignore_missing_imports = true   # pyspark is optional and imported lazily
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+
+[tool.coverage.run]
+source = ["lakecheck"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
 [tool.ruff]
 line-length = 110
 target-version = "py310"
 builtins = ["spark", "dbutils", "displayHTML"]
 
 [tool.ruff.lint]
-select = ["E9", "F"]
+# pycodestyle, pyflakes, import order, bugbear (likely bugs) and comprehension simplifications
+select = ["E", "W", "F", "I", "B", "C4"]
+ignore = ["E501", "E731", "E402"]  # long SQL lines, small lambdas, and imports placed next to the tests using them

@@ -83,18 +83,18 @@ step of the job. For the daily schedule, deploy `examples/databricks.yml`
   default `validity`). Re-tag any rule by editing its JSON.
 - `severity`: `low|medium|high|critical`. `enabled: false` removes a rule from all pipelines.
 
-## Rule catalogue (59 rules)
+## Rule catalogue (62 rules)
 
-30 run automatically once selected. The other 29 need an override that names columns or
+32 run automatically once selected. The other 30 need an override that names columns or
 supplies parameters, and are skipped quietly on tables that don't configure them. Rule ids and
 check names follow the vocabulary of Great Expectations, Soda, Deequ, dbt, AWS Glue DQDL and
 Databricks DQX.
 
 | Area | Rules (auto = runs without config) | Comparable in other tools |
 |---|---|---|
-| Completeness | `NOT_NULL_KEYS` (auto), `NOT_EMPTY_STRING` (auto), `PLACEHOLDER_NULLS` (auto), `NOT_NULL_COLUMNS` | dbt `not_null`, Glue `IsComplete`/`Completeness`, Soda `missing_count`, DQX `is_not_null_and_not_empty` |
+| Completeness | `NOT_NULL_KEYS` (auto), `NOT_EMPTY_STRING` (auto), `PLACEHOLDER_NULLS` (auto), `NOT_NULL_COLUMNS`, `NO_MISSING_PERIODS` (no empty hour/day/week/month between first and last value) | dbt `not_null`, Glue `IsComplete`/`Completeness`, Soda `missing_count`, DQX `is_not_null_and_not_empty` |
 | Validity | `NON_NEGATIVE_AMOUNTS` (auto), `POSITIVE_VALUES`, `NO_NAN_INF` (auto), `IN_RANGE`, `ACCEPTED_VALUES`, `STRING_LENGTH`, `NO_PADDING_WHITESPACE` (auto), `LATITUDE_RANGE` / `LONGITUDE_RANGE` / `PERCENTAGE_RANGE` (auto, by column name) | GE `values_to_be_between` / `in_set`, Glue `ColumnValues`/`ColumnLength`, DQX `is_in_range`/`is_in_list`/`is_latitude` |
-| Formats | `EMAIL_FORMAT`, `UUID_FORMAT`, `IPV4_FORMAT`, `URL_FORMAT`, `PHONE_FORMAT`, `COUNTRY_CODE_ISO2`, `CURRENCY_CODE_ISO4217`, `VALID_DATE_STRING` (all auto, by column name) | DQX `is_valid_email`/`is_valid_uuid`/`is_valid_ipv4_address`/`is_valid_url`/`is_valid_country_code`/`is_valid_currency_code`/`is_valid_date`, GE `match_regex` |
+| Formats | `EMAIL_FORMAT`, `UUID_FORMAT`, `IPV4_FORMAT`, `URL_FORMAT`, `PHONE_FORMAT`, `COUNTRY_CODE_ISO2`, `CURRENCY_CODE_ISO4217`, `VALID_DATE_STRING`, `CARD_NUMBER_LUHN` (Luhn check digit), `VALID_JSON` (all auto, by column name) | DQX `is_valid_email`/`is_valid_uuid`/`is_valid_ipv4_address`/`is_valid_url`/`is_valid_country_code`/`is_valid_currency_code`/`is_valid_date`, GE `match_regex` |
 | Timeliness | `FRESHNESS`, `FRESHNESS_AUTO` (auto, on `updated_at`-style columns), `RECORD_FRESHNESS` (share of records within an SLA, or event-to-ingest lag), `NO_FUTURE_TIMESTAMPS` (auto), `SENTINEL_DATES` (auto) | Soda `freshness`, dbt `recency`, Glue `DataFreshness`, DQX `is_not_in_future` |
 | Uniqueness / keys | `UNIQUE_KEY`, `COMPOSITE_UNIQUE`, `REFERENTIAL_INTEGRITY`, `NOT_CONSTANT`, `DISTINCT_COUNT_BETWEEN` | dbt `unique`/`relationships`/`unique_combination_of_columns`, Glue `IsUnique`/`ReferentialIntegrity`/`DistinctValuesCount`, DQX `is_unique`/`foreign_key` |
 | Statistics | `MEAN_BETWEEN`, `STDDEV_BETWEEN`, `SUM_BETWEEN`, `MIN_BETWEEN`, `MAX_BETWEEN`, `MEDIAN_BETWEEN`, `NO_OUTLIERS_MAD` | Glue `Mean`/`StandardDeviation`/`Sum`, GE `column_mean_to_be_between`, DQX `is_aggr_not_greater_than` |
@@ -104,12 +104,12 @@ Databricks DQX.
 | Anomaly | `ROW_COUNT_ANOMALY` (auto), `NULL_PCT_ANOMALY` (auto), `MEAN_ANOMALY`, `DISTINCT_COUNT_ANOMALY` | Soda anomaly detection, Glue `DetectAnomalies`/dynamic rules, DQX `has_no_aggr_outliers` |
 | Custom SQL | `SQL_EXPRESSION`, `AGGREGATE_EXPRESSION`, `CUSTOM_SQL` (a guarded SELECT returning one number) | dbt `expression_is_true`, Deequ `satisfies`, Glue `CustomSql`, DQX `sql_expression` |
 
-Run `python -c "import json;[print(r['rule_id'],'-',r['name']) for r in json.load(open('src/lakecheck/resources/default_rules.json'))]"`
-for the live list. Each rule's `description` explains the override it needs.
+Run `lakecheck rules` (or `lakecheck rules --tag completeness`, `--json`) for the live list, and
+`lakecheck checks in_range` for the params a check accepts. Each rule's `description` explains the override it needs.
 
-**Not implemented**: Luhn validation, geometry checks, column correlation / entropy, row-by-row
-dataset diffs (`compare_datasets`), time-window gap checks, JSON-schema checks, and ML-based anomaly
-models. `SQL_EXPRESSION`, `AGGREGATE_MATCH` and `CUSTOM_SQL` cover most one-off cases.
+**Not implemented**: geometry checks, column correlation / entropy, row-by-row dataset diffs
+(`compare_datasets`), JSON-schema checks (`VALID_JSON` only checks that a value parses), and ML-based
+anomaly models. `SQL_EXPRESSION`, `AGGREGATE_MATCH` and `CUSTOM_SQL` cover most one-off cases.
 
 ### Rules that need configuration
 
@@ -268,6 +268,39 @@ It also checks rule ids and tags, override shapes (for example `filter` placed i
 table names, and duplicate (pipeline, table) entries. An override for a rule the table does not select
 produces a warning, because it never runs.
 
+**Params are validated too.** Every check declares the params it reads ([params.py](src/lakecheck/params.py)),
+and overrides are checked once merged with the rule's defaults:
+
+```
+  - ...overrides.IN_RANGE.params: unknown param 'mn' for check 'in_range' (did you mean 'min'?)
+  - ...overrides.NOT_NULL_COLUMNS.params: 'max_fail_pct' must be <= 100, got 150
+  - ...overrides.MEAN_BETWEEN.params: 'min' (500) must be <= 'max' (10)
+  - ...overrides.ACCEPTED_VALUES.params: 'values' must not be empty
+```
+
+That covers names, types (`"5"` is not a number), ranges, choices (`agg`, `direction`, `grain`), required
+params, min <= max pairs, reference-table names and `CUSTOM_SQL` being a single SELECT. Regexes used in
+Spark are Java regex, so one that doesn't compile in Python only warns. The same spec is applied:
+
+- when rules are loaded (`sync_rules()`, `load_rules_json()`): unknown rule keys, `applies_to` keys,
+  data types and regexes are reported, every bad rule at once;
+- by `run(tables=..., overrides=...)`, `apply_rules()` / `split()`, which also reject unknown tags, invalid
+  table names, `max_parallelism < 1` and unknown severities before any Spark job starts;
+- by the engine, for config already stored in `lakecheck_pipeline_config`: a bad instance becomes a
+  `CONFIG_ERROR` for that rule only.
+
+Errors are raised as `lakecheck.ConfigError` (a `ValueError`) with `.errors` and `.warnings` lists.
+
+### Validate in CI, without Spark
+
+```bash
+lakecheck validate pipelines.json                  # bundled rules
+lakecheck validate pipelines/*.json --rules my_rules.json --strict   # warnings fail too
+```
+
+Exit code 1 on any error, so a PR to the config repository fails before a bad config is synced.
+`lc.validate_config("pipelines.json")` does the same against the rules synced to the workspace.
+
 ## Selecting rules for a pipeline
 
 In `pipelines.json`, per pipeline or per table (table wins):
@@ -372,15 +405,37 @@ ORDER BY array_position(array('critical','high','medium','low'), severity);
 ## Development
 
 ```bash
-pip install pytest && pytest                       # pure-Python tests, no Spark, ~0.1s
+pip install -e ".[dev]"
+ruff check . && mypy && pytest --ignore=tests/integration --cov   # pure-Python, no Spark, < 1s
 ```
+
+Package layout. Everything except `runner.py` and `store.py` is pure Python, with SQL executors injected,
+so it is unit-tested without Spark:
+
+| Module | Responsibility |
+|---|---|
+| `runner.py` | `LakeCheck` facade: argument validation, Spark execution, parallel tables |
+| `store.py` | The six Delta tables: DDL, reads, MERGE / append writes |
+| `engine.py` | One table: plan probes, run the single scan, evaluate results |
+| `checks.py` | Check catalogue: SQL builders (row conditions, aggregates, side queries) and evaluators |
+| `params.py` | Declarative param spec per check and `validate_params()` |
+| `rules.py` / `overrides.py` | Rule model and selection; expanding overrides into rule instances |
+| `config_validation.py` | Pipeline config validation with suggestions |
+| `rowlevel.py` | `split()` / `apply_rules()` SQL |
+| `anomaly.py`, `scorecard.py`, `profiler.py` | z-score detection, weighted scorecard, rule suggestions |
+| `models.py`, `errors.py`, `sql.py` | Result records, exceptions, quoting helpers |
+| `cli.py` | `lakecheck validate / rules / checks` |
+
+Adding a check: add its SQL builder to the right family in `checks.py`, an evaluator if it is not a
+row-count check, and its params to `SPECS` in `params.py`. `tests/test_validation.py` fails if a check
+has no param spec.
 
 Integration tests run the real `LakeCheck` class on local Spark with Delta, with ANSI mode off and
 on, and assert exact failure counts on deliberately dirty data. They need Java 11 or 17 and are skipped
 automatically when pyspark is missing:
 
 ```bash
-pip install "pyspark==3.5.*" "delta-spark==3.2.*" pytest
+pip install -e ".[integration]"      # pyspark 3.5.3 + delta-spark 3.2 (delta 3.2 fails on pyspark 3.5.10)
 pytest tests/integration           # about 2 minutes; Delta jars are downloaded on first run
 ```
 
