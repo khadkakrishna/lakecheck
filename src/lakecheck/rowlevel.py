@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import checks
+from .overrides import instances
 from .rules import SEVERITIES, Rule, applicable_columns
 
 ERRORS_COL = "_lakecheck_errors"
@@ -36,13 +37,6 @@ class RowPlan:
     skipped: List[Tuple[str, str]]  # (rule_id, reason)
 
 
-def _instances(overrides: Dict[str, Any], rule_id: str) -> List[Dict[str, Any]]:
-    ov = overrides.get(rule_id)
-    if ov is None:
-        return [{}]
-    return list(ov) if isinstance(ov, list) else [ov]
-
-
 def _unique_condition(cols: Sequence[str], flt: Optional[str]) -> str:
     part = ", ".join(checks.quote_ident(c) for c in cols)
     # single column: NULLs are not duplicates (matches count(DISTINCT)); composite keys compare NULLs as equal
@@ -62,15 +56,14 @@ def plan_row_conditions(rules: Sequence[Rule], columns: Sequence[Dict[str, str]]
         if rule.check not in ROW_CHECKS:
             skipped.append((rule.rule_id, f"'{rule.check}' is a table-level check"))
             continue
-        for inst in _instances(overrides, rule.rule_id):
-            if rule.applies_to.get("requires_override") and not inst:
-                continue
-            params = {**rule.params, **(inst.get("params") or {})}
-            flt = inst.get("filter")
-            explicit = inst.get("columns")
+        for inst in instances(rule, overrides):
+            params, flt, explicit = inst.params, inst.filter, inst.columns
             label = params.get("name") or rule.name
+            invalid = "invalid params: " + "; ".join(inst.errors) if inst.errors else None
             try:
                 if rule.scope == "table":
+                    if invalid:
+                        raise ValueError(invalid)
                     if rule.check == "composite_unique":
                         cols = explicit or params.get("columns") or []
                         if not cols or any(c not in names for c in cols):
@@ -83,6 +76,8 @@ def plan_row_conditions(rules: Sequence[Rule], columns: Sequence[Dict[str, str]]
                         conds.append(RowCondition(rule, None, f"({cond}) AND ({flt})" if flt else cond, label))
                     continue
                 targets = applicable_columns(rule, columns, explicit)
+                if invalid and targets:
+                    raise ValueError(invalid)
                 for col in targets:
                     if col not in names:
                         raise ValueError(f"column {col!r} not found")
