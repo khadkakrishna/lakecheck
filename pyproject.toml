@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lakecheck"
+dynamic = ["version"]
+description = "Schema-driven data quality checks and anomaly detection for Databricks jobs"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Krishna Khadka" }]
+keywords = ["data-quality", "databricks", "spark", "delta", "anomaly-detection"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Typing :: Typed",
+]
+dependencies = []  # pyspark is provided by the Databricks runtime
+
+[project.optional-dependencies]
+spark = ["pyspark>=3.5,<4"]
+test = ["pytest>=7"]
+integration = ["pyspark==3.5.*", "delta-spark==3.2.*", "pytest>=7"]
+dev = ["build", "twine", "ruff", "pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/khadkakrishna/lakecheck"
+Issues = "https://github.com/khadkakrishna/lakecheck/issues"
+Changelog = "https://github.com/khadkakrishna/lakecheck/blob/main/CHANGELOG.md"
+
+[tool.setuptools.dynamic]
+version = { attr = "lakecheck.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+lakecheck = ["py.typed", "resources/*.json"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+builtins = ["spark", "dbutils", "displayHTML"]
+
+[tool.ruff.lint]
+select = ["E9", "F"]

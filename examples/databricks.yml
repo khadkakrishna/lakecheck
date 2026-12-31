@@ -1,0 +1,36 @@
+# Databricks Asset Bundle: daily DQ job. Adjust workspace host, wheel path and cluster.
+bundle:
+  name: lakecheck
+
+artifacts:
+  lakecheck_wheel:
+    type: whl
+    path: ..
+    build: python -m build --wheel
+
+targets:
+  dev:
+    workspace:
+      host: https://<workspace>.cloud.databricks.com
+
+resources:
+  jobs:
+    daily_data_quality:
+      name: daily-data-quality
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?"   # 06:00 daily
+        timezone_id: UTC
+      tasks:
+        - task_key: run_dq
+          notebook_task:
+            notebook_path: ./run_lakecheck_notebook.py
+            base_parameters:
+              catalog: main
+              schema: data_quality
+              pipelines_json: /Workspace/Shared/lakecheck/pipelines.json
+          libraries:
+            - whl: ../dist/*.whl
+          new_cluster:
+            spark_version: 15.4.x-scala2.12
+            node_type_id: i3.xlarge
+            num_workers: 1

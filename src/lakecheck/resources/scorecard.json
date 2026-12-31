@@ -1,0 +1,10 @@
+{
+  "dimensions": [
+    {"dimension": "accuracy",     "metric": "% matching reference source", "weight": 25, "target": ">95"},
+    {"dimension": "completeness", "metric": "% required fields populated", "weight": 20, "target": ">98"},
+    {"dimension": "consistency",  "metric": "% agreement across systems",  "weight": 15, "target": ">90"},
+    {"dimension": "timeliness",   "metric": "% records updated within SLA", "weight": 15, "target": ">95"},
+    {"dimension": "validity",     "metric": "% records passing all rules", "weight": 15, "target": ">98"},
+    {"dimension": "uniqueness",   "metric": "% unique entities",           "weight": 10, "target": ">99"}
+  ]
+}

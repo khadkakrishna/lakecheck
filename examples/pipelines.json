@@ -1,0 +1,119 @@
+{
+  "pipelines": [
+    {
+      "pipeline_name": "orders_daily",
+      "include_rules": [
+        "*"
+      ],
+      "exclude_rules": [
+        "NOT_EMPTY_STRING"
+      ],
+      "tables": [
+        {
+          "table": "main.sales.orders",
+          "where_clause": "order_date >= date_sub(current_date(), 1)",
+          "overrides": {
+            "UNIQUE_KEY": {
+              "columns": [
+                "order_id"
+              ]
+            },
+            "FRESHNESS": {
+              "columns": [
+                "updated_at"
+              ],
+              "params": {
+                "max_age_hours": 6
+              }
+            },
+            "ACCEPTED_VALUES": {
+              "columns": [
+                "status"
+              ],
+              "params": {
+                "values": [
+                  "NEW",
+                  "PAID",
+                  "SHIPPED",
+                  "CANCELLED"
+                ]
+              }
+            },
+            "ROW_COUNT_MIN": {
+              "params": {
+                "min_rows": 1000
+              }
+            }
+          }
+        },
+        {
+          "table": "main.sales.order_items",
+          "include_rules": [
+            "NOT_NULL_KEYS",
+            "NON_NEGATIVE_AMOUNTS",
+            "ROW_COUNT_MIN",
+            "SCHEMA_DRIFT",
+            "REFERENTIAL_INTEGRITY",
+            "COMPOSITE_UNIQUE",
+            "MEAN_BETWEEN",
+            "SQL_EXPRESSION"
+          ],
+          "overrides": {
+            "REFERENTIAL_INTEGRITY": {
+              "columns": [
+                "order_id"
+              ],
+              "params": {
+                "ref_table": "main.sales.orders",
+                "ref_column": "order_id"
+              }
+            },
+            "COMPOSITE_UNIQUE": {
+              "columns": [
+                "order_id",
+                "line_no"
+              ]
+            },
+            "MEAN_BETWEEN": {
+              "columns": [
+                "unit_price"
+              ],
+              "params": {
+                "min": 1,
+                "max": 5000
+              }
+            },
+            "SQL_EXPRESSION": [
+              {
+                "params": {
+                  "name": "line total adds up",
+                  "expression": "abs(line_total - qty * unit_price) < 0.01"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "pipeline_name": "customers_weekly",
+      "include_tags": [
+        "completeness",
+        "format",
+        "schema"
+      ],
+      "tables": [
+        {
+          "table": "main.crm.customers",
+          "overrides": {
+            "UNIQUE_KEY": {
+              "columns": [
+                "customer_id"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
